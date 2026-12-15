@@ -1102,3 +1102,51 @@ main {
   from { transform: translate3d(-1%, 0, 0) scale(1); }
   to { transform: translate3d(1%, 1%, 0) scale(1.04); }
 }
+
+.day-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.photo-add-button {
+  position: relative;
+  overflow: hidden;
+}
+
+.photo-add-button input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.photo-add-button.disabled {
+  cursor: wait;
+  opacity: .65;
+}
+
+.photo-add-button input:disabled {
+  cursor: wait;
+}
+
+.day-media {
+  position: relative;
+}
+
+.remove-media-button {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  min-height: 36px;
+  background: rgba(15, 11, 12, .88);
+  backdrop-filter: blur(8px);
+}
+
+@media (max-width: 600px) {
+  .day-edit-actions { gap: 6px; }
+  .photo-add-button { padding: 8px 10px; font-size: 11px; }
+  .remove-media-button { top: 8px; right: 8px; min-height: 34px; padding: 6px 10px; }
+}
