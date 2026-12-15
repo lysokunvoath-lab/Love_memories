@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { supabase, supabaseConfigError } from "./lib/supabase";
+import { fetchGalleryMemories } from "./lib/memories";
+import { getErrorMessage } from "./lib/errors";
+import { useGalleryActions } from "./hooks/useGalleryActions";
 
-const storageBucket = "memory-media";
-const signedUrlLifetime = 60 * 60 * 24;
 const expectedAnniversary = import.meta.env.VITE_ANNIVERSARY_DATE;
 const appConfigError = supabaseConfigError || (!expectedAnniversary
   ? "Set VITE_ANNIVERSARY_DATE in .env to the anniversary date, then restart Vite."
@@ -19,69 +20,6 @@ function formatDate(dateString) {
   };
 }
 
-function getErrorMessage(error) {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null) {
-    const fields = ["message", "code", "details", "hint"]
-      .filter(field => typeof error[field] === "string" && error[field])
-      .map(field => `${field}: ${error[field]}`);
-    return fields.length > 0 ? fields.join(" — ") : JSON.stringify(error);
-  }
-  return String(error);
-}
-
-async function fetchGalleryMemories(galleryId) {
-  const { data, error } = await supabase
-    .from("memories")
-    .select("id, gallery_id, memory_date, title, location, note, media(id, storage_path, media_type, original_name, sort_order)")
-    .eq("gallery_id", galleryId)
-    .order("memory_date", { ascending: true });
-
-  if (error) throw error;
-
-  const paths = (data ?? []).flatMap(memory => (memory.media ?? []).map(media => media.storage_path));
-  let urlsByPath = new Map();
-
-  if (paths.length > 0) {
-    const { data: signedUrls, error: signedUrlError } = await supabase
-      .storage
-      .from(storageBucket)
-      .createSignedUrls(paths, signedUrlLifetime);
-
-    if (signedUrlError) throw signedUrlError;
-    urlsByPath = new Map((signedUrls ?? []).map(item => [item.path, item.signedUrl]));
-  }
-
-  return (data ?? []).map(memory => ({
-    id: memory.id,
-    galleryId: memory.gallery_id,
-    date: memory.memory_date,
-    title: memory.title,
-    location: memory.location ?? "",
-    note: memory.note ?? "",
-    media: (memory.media ?? [])
-      .sort((a, b) => a.sort_order - b.sort_order)
-      .map(media => {
-        const url = urlsByPath.get(media.storage_path);
-        if (!url) throw new Error(`Could not create a viewing link for ${media.original_name || "a memory file"}.`);
-        return {
-          id: media.id,
-          url,
-          storagePath: media.storage_path,
-          type: media.media_type,
-          originalName: media.original_name
-        };
-      })
-  }));
-}
-
-async function deleteStoredMedia(paths) {
-  if (paths.length === 0) return;
-
-  const { error } = await supabase.storage.from(storageBucket).remove(paths);
-  if (error) throw error;
-}
-
 function Media({ media, className = "" }) {
   if (media.type === "video") {
     return <video className={className} src={media.url} muted controls playsInline />;
@@ -96,6 +34,8 @@ function App() {
   const [memories, setMemories] = useState([]);
   const [view, setView] = useState("grid");
   const [selectedDay, setSelectedDay] = useState(null);
+  const [isEditingMedia, setIsEditingMedia] = useState(false);
+  const [selectedMediaIds, setSelectedMediaIds] = useState([]);
   const [uploadedFiles, setUploadedFiles] = useState([]);
   const [lightboxMedia, setLightboxMedia] = useState(null);
   const [loadingGallery, setLoadingGallery] = useState(false);
@@ -106,6 +46,7 @@ function App() {
   const [anniversaryInput, setAnniversaryInput] = useState("");
   const dialogRef = useRef(null);
   const lightboxRef = useRef(null);
+  const swipeStartRef = useRef(null);
 
   useEffect(() => {
     if (gateState !== "unlocked" || !supabase) {
@@ -188,6 +129,9 @@ function App() {
   }, [uploadedFiles]);
 
   const sortedMemories = [...memories].sort((a, b) => a.date.localeCompare(b.date));
+  const lightboxIndex = selectedDay && lightboxMedia
+    ? selectedDay.media.findIndex(media => media.id === lightboxMedia.id)
+    : -1;
 
   function openDialog() {
     setFormError("");
@@ -201,6 +145,42 @@ function App() {
   function openLightbox(media) {
     setLightboxMedia(media);
     lightboxRef.current?.showModal();
+  }
+
+  function navigateLightbox(direction) {
+    if (!selectedDay || !lightboxMedia) return;
+    const currentIndex = selectedDay.media.findIndex(media => media.id === lightboxMedia.id);
+    if (currentIndex < 0) return;
+
+    const nextIndex = currentIndex + direction;
+    if (nextIndex < 0 || nextIndex >= selectedDay.media.length) return;
+    setLightboxMedia(selectedDay.media[nextIndex]);
+  }
+
+  function handleLightboxPointerDown(event) {
+    if (event.pointerType === "mouse") {
+      swipeStartRef.current = null;
+      return;
+    }
+
+    if (event.target instanceof HTMLVideoElement) {
+      const bounds = event.target.getBoundingClientRect();
+      if (event.clientY >= bounds.bottom - 56) return;
+    }
+
+    swipeStartRef.current = { x: event.clientX, y: event.clientY };
+  }
+
+  function handleLightboxPointerUp(event) {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start) return;
+
+    const deltaX = event.clientX - start.x;
+    const deltaY = event.clientY - start.y;
+    if (Math.abs(deltaX) < 55 || Math.abs(deltaX) < Math.abs(deltaY) * 1.25) return;
+
+    navigateLightbox(deltaX < 0 ? 1 : -1);
   }
 
   function handleFiles(event) {
@@ -233,271 +213,35 @@ function App() {
     setError("");
     setGallery(null);
     setMemories([]);
+    setIsEditingMedia(false);
+    setSelectedMediaIds([]);
   }
 
-  async function handleDeleteMemory() {
-    if (!supabase || !gallery || !selectedDay || busy) return;
-
-    const memoryToDelete = selectedDay;
-    if (!window.confirm(`Permanently delete "${memoryToDelete.title}" and all its photos and videos?`)) return;
-
-    const paths = memoryToDelete.media.map(media => media.storagePath);
-    let storageRemovalAttempted = false;
-    setBusy(true);
-    setError("");
-
-    try {
-      storageRemovalAttempted = paths.length > 0;
-      await deleteStoredMedia(paths);
-
-      const { error: deleteError } = await supabase
-        .from("memories")
-        .delete()
-        .eq("id", memoryToDelete.id)
-        .eq("gallery_id", gallery.id)
-        .select("id")
-        .single();
-
-      if (deleteError) throw deleteError;
-
-      setMemories(current => current.filter(memory => memory.id !== memoryToDelete.id));
-      setSelectedDay(null);
-    } catch (deleteError) {
-      const partialMessage = storageRemovalAttempted ? " Some media may already have been removed." : "";
-      setError(`Could not delete this memory: ${getErrorMessage(deleteError)}${partialMessage}`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleAddMedia(event) {
-    const input = event.currentTarget;
-    const files = Array.from(input.files ?? []);
-    input.value = "";
-
-    if (!supabase || !gallery || !selectedDay || busy || files.length === 0) return;
-
-    const memoryId = selectedDay.id;
-    const uploadedPaths = [];
-    setBusy(true);
-    setError("");
-
-    try {
-      for (const file of files) {
-        const safeName = file.name.replace(/[^\w.-]+/g, "_");
-        const storagePath = `${gallery.id}/${memoryId}/${crypto.randomUUID()}-${safeName}`;
-        const { error: uploadError } = await supabase.storage
-          .from(storageBucket)
-          .upload(storagePath, file, {
-            cacheControl: "3600",
-            contentType: file.type,
-            upsert: false
-          });
-
-        if (uploadError) throw uploadError;
-        uploadedPaths.push(storagePath);
-
-        const { error: metadataError } = await supabase.from("media").insert({
-          memory_id: memoryId,
-          storage_path: storagePath,
-          media_type: file.type.startsWith("video/") ? "video" : "image",
-          original_name: file.name,
-          mime_type: file.type || null,
-          size_bytes: file.size
-        });
-
-        if (metadataError) throw metadataError;
-      }
-
-      const updatedMemories = await fetchGalleryMemories(gallery.id);
-      setMemories(updatedMemories);
-      setSelectedDay(updatedMemories.find(memory => memory.id === memoryId) ?? null);
-    } catch (uploadError) {
-      const cleanupErrors = [];
-      if (uploadedPaths.length > 0) {
-        const { error: metadataCleanupError } = await supabase
-          .from("media")
-          .delete()
-          .eq("memory_id", memoryId)
-          .in("storage_path", uploadedPaths);
-
-        if (metadataCleanupError) {
-          cleanupErrors.push(`media record cleanup failed: ${metadataCleanupError.message}`);
-        } else {
-          const { error: storageCleanupError } = await supabase.storage
-            .from(storageBucket)
-            .remove(uploadedPaths);
-          if (storageCleanupError) cleanupErrors.push(`file cleanup failed: ${storageCleanupError.message}`);
-        }
-      }
-
-      const cleanupMessage = cleanupErrors.length > 0 ? ` (${cleanupErrors.join("; ")})` : "";
-      setError(`Could not add photos or videos: ${getErrorMessage(uploadError)}${cleanupMessage}`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDeleteMedia(mediaToDelete) {
-    if (!supabase || !gallery || !selectedDay || busy) return;
-    if (!window.confirm(`Permanently remove this ${mediaToDelete.type} from "${selectedDay.title}"?`)) return;
-
-    const memoryId = selectedDay.id;
-    let storageRemovalAttempted = false;
-    setBusy(true);
-    setError("");
-
-    try {
-      storageRemovalAttempted = true;
-      await deleteStoredMedia([mediaToDelete.storagePath]);
-
-      const { error: deleteError } = await supabase
-        .from("media")
-        .delete()
-        .eq("id", mediaToDelete.id)
-        .eq("memory_id", memoryId)
-        .select("id")
-        .single();
-
-      if (deleteError) throw deleteError;
-
-      setMemories(current => current.map(memory => (
-        memory.id === memoryId
-          ? { ...memory, media: memory.media.filter(media => media.id !== mediaToDelete.id) }
-          : memory
-      )));
-      setSelectedDay(current => current?.id === memoryId
-        ? { ...current, media: current.media.filter(media => media.id !== mediaToDelete.id) }
-        : current);
-    } catch (deleteError) {
-      const partialMessage = storageRemovalAttempted ? " The file may already have been removed." : "";
-      setError(`Could not remove this media: ${getErrorMessage(deleteError)}${partialMessage}`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDeleteAlbum() {
-    if (!supabase || !gallery || busy) return;
-
-    const galleryToDelete = gallery;
-    if (!window.confirm("Permanently delete the entire album and all its memories, photos, and videos?")) return;
-
-    let storageRemovalAttempted = false;
-    setBusy(true);
-    setError("");
-
-    try {
-      const { data: memoryRows, error: memoriesError } = await supabase
-        .from("memories")
-        .select("media(storage_path)")
-        .eq("gallery_id", galleryToDelete.id);
-
-      if (memoriesError) throw memoriesError;
-
-      const paths = (memoryRows ?? []).flatMap(memory => (memory.media ?? []).map(media => media.storage_path));
-      storageRemovalAttempted = paths.length > 0;
-      await deleteStoredMedia(paths);
-
-      const { error: deleteError } = await supabase
-        .from("galleries")
-        .delete()
-        .eq("id", galleryToDelete.id)
-        .select("id")
-        .single();
-
-      if (deleteError) throw deleteError;
-
-      setGallery(null);
-      setMemories([]);
-      setSelectedDay(null);
-      setGateState("locked");
-    } catch (deleteError) {
-      const partialMessage = storageRemovalAttempted ? " Some media may already have been removed." : "";
-      setError(`Could not delete the album: ${getErrorMessage(deleteError)}${partialMessage}`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleSubmit(event) {
-    event.preventDefault();
-    if (!supabase || !gallery) return;
-
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    const date = String(form.get("date") ?? "");
-    const title = String(form.get("title") ?? "").trim();
-    if (!date || !title) return;
-
-    setBusy(true);
-    setFormError("");
-    let memoryId = null;
-    const uploadedPaths = [];
-
-    try {
-      const { data: memory, error: memoryError } = await supabase
-        .from("memories")
-        .insert({
-          gallery_id: gallery.id,
-          memory_date: date,
-          title,
-          location: String(form.get("location") ?? "").trim() || null,
-          note: String(form.get("note") ?? "").trim() || null
-        })
-        .select("id")
-        .single();
-
-      if (memoryError) throw memoryError;
-      memoryId = memory.id;
-
-      for (const { file } of uploadedFiles) {
-        const safeName = file.name.replace(/[^\w.-]+/g, "_");
-        const storagePath = `${gallery.id}/${memory.id}/${crypto.randomUUID()}-${safeName}`;
-        const { error: uploadError } = await supabase.storage
-          .from(storageBucket)
-          .upload(storagePath, file, {
-            cacheControl: "3600",
-            contentType: file.type,
-            upsert: false
-          });
-
-        if (uploadError) throw uploadError;
-        uploadedPaths.push(storagePath);
-
-        const { error: metadataError } = await supabase.from("media").insert({
-          memory_id: memory.id,
-          storage_path: storagePath,
-          media_type: file.type.startsWith("video/") ? "video" : "image",
-          original_name: file.name,
-          mime_type: file.type || null,
-          size_bytes: file.size
-        });
-
-        if (metadataError) throw metadataError;
-      }
-
-      const updatedMemories = await fetchGalleryMemories(gallery.id);
-      setMemories(updatedMemories);
-      formElement.reset();
-      setUploadedFiles([]);
-      closeDialog();
-    } catch (saveError) {
-      const cleanupErrors = [];
-      if (uploadedPaths.length > 0) {
-        const { error: removeError } = await supabase.storage.from(storageBucket).remove(uploadedPaths);
-        if (removeError) cleanupErrors.push(`file cleanup failed: ${removeError.message}`);
-      }
-      if (memoryId) {
-        const { error: deleteError } = await supabase.from("memories").delete().eq("id", memoryId);
-        if (deleteError) cleanupErrors.push(`memory cleanup failed: ${deleteError.message}`);
-      }
-      const cleanupMessage = cleanupErrors.length > 0 ? ` (${cleanupErrors.join("; ")})` : "";
-      setFormError(`Could not save this memory: ${getErrorMessage(saveError)}${cleanupMessage}`);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const {
+    handleDeleteMemory,
+    handleAddMedia,
+    handleDeleteMedia,
+    handleDeleteAlbum,
+    handleSubmit,
+    toggleMediaSelection,
+    toggleMediaEditing
+  } = useGalleryActions({
+    gallery,
+    selectedDay,
+    uploadedFiles,
+    busy,
+    setBusy,
+    setError,
+    setFormError,
+    setMemories,
+    setSelectedDay,
+    setSelectedMediaIds,
+    setIsEditingMedia,
+    setUploadedFiles,
+    setGallery,
+    setGateState,
+    closeDialog
+  });
 
   return (
     <>
@@ -663,22 +407,44 @@ function App() {
             {selectedDay && (
               <section className="day-view">
                 <div className="day-toolbar">
-                  <button className="back-button" onClick={() => setSelectedDay(null)}>
+                  <button className="back-button" onClick={() => {
+                    setSelectedDay(null);
+                    setIsEditingMedia(false);
+                    setSelectedMediaIds([]);
+                  }}>
                     <span aria-hidden="true">←</span> Back to timeline
                   </button>
                   <div className="day-edit-actions">
-                    <label className={`add-button photo-add-button ${busy ? "disabled" : ""}`}>
-                      <span aria-hidden="true">+</span>
-                      <span>{busy ? "Working..." : "Add photos or videos"}</span>
-                      <input
-                        type="file"
-                        accept="image/*,video/*"
-                        multiple
-                        onChange={handleAddMedia}
-                        disabled={busy}
-                        aria-label="Add photos or videos to this memory"
-                      />
-                    </label>
+                    {isEditingMedia ? (
+                      <>
+                        <label className={`add-button photo-add-button ${busy ? "disabled" : ""}`}>
+                          <span aria-hidden="true">+</span>
+                          <span>{busy ? "Working..." : "Add photos or videos"}</span>
+                          <input
+                            type="file"
+                            accept="image/*,video/*"
+                            multiple
+                            onChange={handleAddMedia}
+                            disabled={busy}
+                            aria-label="Add photos or videos to this memory"
+                          />
+                        </label>
+                        <button
+                          className="danger-button remove-selected-button"
+                          onClick={() => handleDeleteMedia(selectedDay.media.filter(media => selectedMediaIds.includes(media.id)))}
+                          disabled={busy || selectedMediaIds.length === 0}
+                        >
+                          Remove selected ({selectedMediaIds.length})
+                        </button>
+                        <button className="add-button edit-done-button" onClick={toggleMediaEditing} disabled={busy}>
+                          Done
+                        </button>
+                      </>
+                    ) : (
+                      <button className="add-button edit-media-button" onClick={toggleMediaEditing} disabled={busy}>
+                        Edit
+                      </button>
+                    )}
                     <button className="danger-button delete-memory-button" onClick={handleDeleteMemory} disabled={busy}>
                       Delete memory
                     </button>
@@ -695,27 +461,43 @@ function App() {
                 <div className="day-gallery">
                   {selectedDay.media.map((media, index) => (
                     <div
-                      className={`day-media ${index === 0 && selectedDay.media.length > 1 ? "wide" : ""}`}
+                      className={`day-media ${index === 0 && selectedDay.media.length > 1 ? "wide" : ""} ${isEditingMedia ? "editing" : ""}`}
                       key={media.id}
-                      onClick={() => openLightbox(media)}
+                      onClick={() => {
+                        if (!isEditingMedia) openLightbox(media);
+                      }}
                     >
                       <Media media={media} />
-                      <button
-                        className="danger-button remove-media-button"
-                        onClick={event => {
-                          event.stopPropagation();
-                          handleDeleteMedia(media);
-                        }}
-                        disabled={busy}
-                        aria-label={`Remove ${media.type} from ${selectedDay.title}`}
-                        title="Remove this media"
-                      >
-                        Remove
-                      </button>
+                      {isEditingMedia && (
+                        <>
+                          <label className={`media-select ${selectedMediaIds.includes(media.id) ? "selected" : ""}`} onClick={event => event.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={selectedMediaIds.includes(media.id)}
+                              onChange={() => toggleMediaSelection(media.id)}
+                              disabled={busy}
+                              aria-label={`Select ${media.type} from ${selectedDay.title}`}
+                            />
+                            <span>Select</span>
+                          </label>
+                          <button
+                            className="danger-button remove-media-button"
+                            onClick={event => {
+                              event.stopPropagation();
+                              handleDeleteMedia(media);
+                            }}
+                            disabled={busy}
+                            aria-label={`Remove ${media.type} from ${selectedDay.title}`}
+                            title="Remove this media"
+                          >
+                            Remove
+                          </button>
+                        </>
+                      )}
                     </div>
                   ))}
                   {selectedDay.media.length === 0 && (
-                    <p className="day-note">No photos or videos in this memory yet. Add some above.</p>
+                    <p className="day-note">No photos or videos in this memory yet. {isEditingMedia ? "Add some above." : "Choose Edit to add some."}</p>
                   )}
                   {selectedDay.note && <p className="day-note">{selectedDay.note}</p>}
                 </div>
@@ -759,8 +541,39 @@ function App() {
         </form>
       </dialog>
 
-      <dialog className="lightbox" ref={lightboxRef}>
+      <dialog
+        className="lightbox"
+        ref={lightboxRef}
+        onPointerDown={handleLightboxPointerDown}
+        onPointerUp={handleLightboxPointerUp}
+        onPointerCancel={() => {
+          swipeStartRef.current = null;
+        }}
+      >
         <button className="lightbox-close" onClick={() => lightboxRef.current?.close()} aria-label="Close">×</button>
+        {selectedDay && selectedDay.media.length > 1 && (
+          <>
+            <button
+              className="lightbox-nav previous"
+              onClick={() => navigateLightbox(-1)}
+              disabled={lightboxIndex <= 0}
+              aria-label="Previous photo or video"
+            >
+              ←
+            </button>
+            <span className="lightbox-count" aria-live="polite">
+              {lightboxIndex + 1} / {selectedDay.media.length}
+            </span>
+            <button
+              className="lightbox-nav next"
+              onClick={() => navigateLightbox(1)}
+              disabled={lightboxIndex >= selectedDay.media.length - 1}
+              aria-label="Next photo or video"
+            >
+              →
+            </button>
+          </>
+        )}
         {lightboxMedia && <Media media={lightboxMedia} />}
       </dialog>
     </>
