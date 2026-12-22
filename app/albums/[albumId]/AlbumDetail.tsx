@@ -7,6 +7,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { clearGalleryCache, getGalleryData } from "@/lib/gallery-client";
 import { deleteGalleryMedia, uploadGalleryMedia } from "@/lib/gallery-management";
 import type { GalleryAlbum, GalleryMedia } from "@/lib/gallery-types";
+import AnniversaryGate from "@/app/components/AnniversaryGate";
 
 function formatPhotoDate(date: string) {
   return new Date(`${date}T12:00:00`).toLocaleDateString("en-US", {
@@ -31,6 +32,8 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
   const [album, setAlbum] = useState<GalleryAlbum | null>(null);
   const [media, setMedia] = useState<GalleryMedia[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sessionLoading, setSessionLoading] = useState(true);
+  const [unlocked, setUnlocked] = useState(false);
   const [error, setError] = useState("");
   const [lockError, setLockError] = useState("");
   const [locking, setLocking] = useState(false);
@@ -45,6 +48,34 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
   const uploadInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    let active = true;
+    fetch("/api/session", { cache: "no-store" })
+      .then(async (response) => {
+        const result: unknown = await response.json();
+        if (
+          !response.ok ||
+          typeof result !== "object" ||
+          result === null ||
+          !("unlocked" in result)
+        ) {
+          throw new Error("Could not check the gallery session.");
+        }
+        if (active && result.unlocked === true) setUnlocked(true);
+      })
+      .catch(() => {
+        if (active) setError("Could not restore the gallery session. Enter your anniversary date to continue.");
+      })
+      .finally(() => {
+        if (active) setSessionLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!unlocked) return;
     let active = true;
     getGalleryData()
       .then((result) => {
@@ -66,7 +97,7 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
     return () => {
       active = false;
     };
-  }, [albumId]);
+  }, [albumId, unlocked]);
 
   useEffect(() => {
     try {
@@ -214,6 +245,22 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
       setLockError("Could not lock the gallery. Please try again.");
       setLocking(false);
     }
+  }
+
+  if (sessionLoading) {
+    return <main className="session-loading" aria-label="Checking gallery access" />;
+  }
+
+  if (!unlocked) {
+    return (
+      <AnniversaryGate
+        initialError={error}
+        onUnlock={() => {
+          setError("");
+          setUnlocked(true);
+        }}
+      />
+    );
   }
 
   return (

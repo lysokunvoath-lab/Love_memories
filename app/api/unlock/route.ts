@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createUnlockToken, unlockCookieName, unlockSessionSeconds } from "@/lib/unlock-session";
+import { createUnlockToken, unlockCookieName } from "@/lib/unlock-session";
 
 type DateRequest = { date: string };
 
@@ -60,7 +60,6 @@ export async function POST(request: Request) {
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
     path: "/",
-    maxAge: unlockSessionSeconds,
   });
   return response;
 }
