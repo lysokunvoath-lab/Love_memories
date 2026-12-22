@@ -2,11 +2,14 @@
 
 import { AnimatePresence, motion, useInView, useReducedMotion } from "framer-motion";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent, ReactNode } from "react";
+import type { FormEvent, PointerEvent, ReactNode } from "react";
 import { siteConfig } from "@/data/config";
 import { clearGalleryCache, getGalleryData } from "@/lib/gallery-client";
-import type { GalleryAlbum, GalleryData, GalleryPhoto } from "@/lib/gallery-types";
+import { createGalleryAlbum } from "@/lib/gallery-management";
+import { getGalleryErrorMessage } from "@/lib/gallery-types";
+import type { GalleryAlbum, GalleryData, GalleryMedia } from "@/lib/gallery-types";
 import AnniversaryGate from "./components/AnniversaryGate";
 
 type SectionId = "home" | "gallery" | "albums";
@@ -94,8 +97,10 @@ function getDaysTogether(startDate: string) {
 }
 
 export default function HomePage() {
+  const router = useRouter();
   const videoRef = useRef<HTMLVideoElement>(null);
   const lightboxRef = useRef<HTMLDivElement>(null);
+  const createAlbumDialogRef = useRef<HTMLDialogElement>(null);
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
   const [unlocked, setUnlocked] = useState(false);
   const [sessionLoading, setSessionLoading] = useState(true);
@@ -115,10 +120,17 @@ export default function HomePage() {
   const [daysTogether, setDaysTogether] = useState(0);
   const [yearFilter, setYearFilter] = useState("All");
   const [visibleCount, setVisibleCount] = useState(8);
-  const [lightboxPhoto, setLightboxPhoto] = useState<GalleryPhoto | null>(null);
+  const [lightboxPhoto, setLightboxPhoto] = useState<GalleryMedia | null>(null);
   const [favorites, setFavorites] = useState<string[]>([]);
   const [storageError, setStorageError] = useState("");
   const [relationshipStartDate, setRelationshipStartDate] = useState("");
+  const [createAlbumOpen, setCreateAlbumOpen] = useState(false);
+  const [albumTitle, setAlbumTitle] = useState("");
+  const [albumDate, setAlbumDate] = useState("");
+  const [albumLocation, setAlbumLocation] = useState("");
+  const [albumNote, setAlbumNote] = useState("");
+  const [creatingAlbum, setCreatingAlbum] = useState(false);
+  const [albumFormError, setAlbumFormError] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -193,6 +205,13 @@ export default function HomePage() {
   }, [unlocked]);
 
   useEffect(() => {
+    const dialog = createAlbumDialogRef.current;
+    if (!dialog) return;
+    if (createAlbumOpen && !dialog.open) dialog.showModal();
+    if (!createAlbumOpen && dialog.open) dialog.close();
+  }, [createAlbumOpen]);
+
+  useEffect(() => {
     if (!unlocked) return;
     const onScroll = () => setScrolled(window.scrollY > 24);
     onScroll();
@@ -247,38 +266,40 @@ export default function HomePage() {
     };
   }, [Boolean(lightboxPhoto)]);
 
-  const galleryPhotos = galleryData?.photos ?? [];
+  const galleryMedia = galleryData?.media ?? [];
   const albums: GalleryAlbum[] = galleryData?.albums ?? [];
   const years = useMemo(
     () => [
       "All",
-      ...Array.from(new Set(galleryPhotos.map((photo) => photo.date.slice(0, 4)))).sort((a, b) =>
+      ...Array.from(new Set(galleryMedia.map((media) => media.date.slice(0, 4)))).sort((a, b) =>
         b.localeCompare(a),
       ),
     ],
-    [galleryPhotos],
+    [galleryMedia],
   );
-  const filteredPhotos = useMemo(
-    () => galleryPhotos.filter((photo) => {
-      const matchesYear = yearFilter === "All" || photo.date.startsWith(yearFilter);
+  const filteredMedia = useMemo(
+    () => galleryMedia.filter((media) => {
+      const matchesYear = yearFilter === "All" || media.date.startsWith(yearFilter);
       return matchesYear;
     }),
-    [galleryPhotos, yearFilter],
+    [galleryMedia, yearFilter],
   );
-  const visiblePhotos = filteredPhotos.slice(0, visibleCount);
+  const visibleMedia = filteredMedia.slice(0, visibleCount);
+  const filteredImages = filteredMedia.filter((media) => media.mediaType === "image");
   const lightboxIndex = lightboxPhoto
-    ? filteredPhotos.findIndex((photo) => photo.id === lightboxPhoto.id)
+    ? filteredImages.findIndex((media) => media.id === lightboxPhoto.id)
     : -1;
   const closeMenu = () => setMenuOpen(false);
 
   const navigateLightbox = useCallback((direction: number) => {
     setLightboxPhoto((current) => {
       if (!current) return current;
-      const index = filteredPhotos.findIndex((photo) => photo.id === current.id);
-      if (index < 0 || filteredPhotos.length === 0) return current;
-      return filteredPhotos[(index + direction + filteredPhotos.length) % filteredPhotos.length];
+      const images = filteredMedia.filter((media) => media.mediaType === "image");
+      const index = images.findIndex((media) => media.id === current.id);
+      if (index < 0 || images.length === 0) return current;
+      return images[(index + direction + images.length) % images.length];
     });
-  }, [filteredPhotos]);
+  }, [filteredMedia]);
 
   useEffect(() => {
     if (!lightboxPhoto) return;
@@ -305,16 +326,37 @@ export default function HomePage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightboxPhoto, navigateLightbox]);
 
-  function toggleFavorite(photo: GalleryPhoto) {
-    const next = favorites.includes(photo.id)
-      ? favorites.filter((id) => id !== photo.id)
-      : [...favorites, photo.id];
+  function toggleFavorite(media: GalleryMedia) {
+    const next = favorites.includes(media.id)
+      ? favorites.filter((id) => id !== media.id)
+      : [...favorites, media.id];
     setFavorites(next);
     try {
       localStorage.setItem("our-memories-favorites", JSON.stringify(next));
       setStorageError("");
     } catch {
       setStorageError("Your browser could not save this favorite.");
+    }
+  }
+
+  async function createAlbum(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setCreatingAlbum(true);
+    setAlbumFormError("");
+    try {
+      const { albumId: createdAlbumId } = await createGalleryAlbum({
+        title: albumTitle.trim(),
+        date: albumDate,
+        location: albumLocation.trim() || null,
+        note: albumNote.trim() || null,
+      });
+      clearGalleryCache();
+      setCreateAlbumOpen(false);
+      router.push(`/albums/${encodeURIComponent(createdAlbumId)}`);
+    } catch (error) {
+      setAlbumFormError(error instanceof Error ? error.message : "The album could not be created.");
+    } finally {
+      setCreatingAlbum(false);
     }
   }
 
@@ -385,6 +427,8 @@ export default function HomePage() {
     setRelationshipStartDate("");
     setYearFilter("All");
     setVisibleCount(8);
+    setCreateAlbumOpen(false);
+    setAlbumFormError("");
     setUnlocked(false);
     setLocking(false);
   }
@@ -450,7 +494,7 @@ export default function HomePage() {
             ref={videoRef}
             className="hero-video"
             src={siteConfig.heroVideo}
-            poster={galleryPhotos[0]?.src}
+            poster={galleryMedia.find((media) => media.mediaType === "image")?.src}
             autoPlay
             muted
             loop
@@ -558,8 +602,8 @@ export default function HomePage() {
               <span className="stat-label">Days together</span>
             </div>
             <div className="stat">
-              <span className="stat-number"><CountUp value={galleryPhotos.length} /></span>
-              <span className="stat-label">Photos</span>
+              <span className="stat-number"><CountUp value={galleryMedia.length} /></span>
+              <span className="stat-label">Memories</span>
             </div>
             <div className="stat">
               <span className="stat-number"><CountUp value={galleryData?.placesCount ?? 0} /></span>
@@ -579,8 +623,81 @@ export default function HomePage() {
                 <p className="eyebrow">ALBUMS</p>
                 <h2 id="albums-title">Little chapters</h2>
               </div>
-              <a className="text-link" href="#gallery">VIEW ALL</a>
+              <div className="albums-heading-actions">
+                <button
+                  className="button manage-toggle"
+                  type="button"
+                  aria-haspopup="dialog"
+                  aria-controls="album-create-form"
+                  onClick={() => {
+                    setCreateAlbumOpen(true);
+                    setAlbumFormError("");
+                  }}
+                >
+                  CREATE ALBUM
+                </button>
+                <a className="text-link" href="#gallery">VIEW ALL</a>
+              </div>
             </div>
+            <dialog
+              ref={createAlbumDialogRef}
+              id="album-create-form"
+              className="album-create-dialog"
+              aria-labelledby="album-create-title"
+              onClose={() => setCreateAlbumOpen(false)}
+            >
+              <form className="media-upload-form" onSubmit={createAlbum}>
+                <p id="album-create-title" className="eyebrow">NEW ALBUM</p>
+                <div className="media-upload-fields">
+                  <label>
+                    Album title
+                    <input
+                      required
+                      maxLength={120}
+                      value={albumTitle}
+                      onChange={(event) => setAlbumTitle(event.target.value)}
+                      placeholder="A little memory"
+                    />
+                  </label>
+                  <label>
+                    Date
+                    <input
+                      required
+                      type="date"
+                      value={albumDate}
+                      onChange={(event) => setAlbumDate(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Place <span>(optional)</span>
+                    <input
+                      maxLength={120}
+                      value={albumLocation}
+                      onChange={(event) => setAlbumLocation(event.target.value)}
+                      placeholder="Where it happened"
+                    />
+                  </label>
+                  <label>
+                    Description <span>(optional)</span>
+                    <input
+                      maxLength={1000}
+                      value={albumNote}
+                      onChange={(event) => setAlbumNote(event.target.value)}
+                      placeholder="Describe this album"
+                    />
+                  </label>
+                </div>
+                {albumFormError && <p className="gallery-error" role="alert">{albumFormError}</p>}
+                <div className="media-upload-actions">
+                  <button className="button" type="button" onClick={() => setCreateAlbumOpen(false)}>
+                    CANCEL
+                  </button>
+                  <button className="button" type="submit" disabled={creatingAlbum}>
+                    {creatingAlbum ? "CREATING..." : "CREATE ALBUM"}
+                  </button>
+                </div>
+              </form>
+            </dialog>
             {galleryLoading ? (
               <p className="empty-results" role="status">Loading albums…</p>
             ) : albums.length ? (
@@ -590,15 +707,24 @@ export default function HomePage() {
                     className="album-tile"
                     key={album.id}
                     href={`/albums/${encodeURIComponent(album.id)}`}
-                    aria-label={`Show ${album.title} album, ${album.count} photos`}
+                    aria-label={`Show ${album.title} album, ${album.count} items`}
                   >
-                    <img src={album.coverSrc} alt="" loading="lazy" decoding="async" />
+                    {album.coverSrc && album.coverMediaType === "video" ? (
+                      <video src={album.coverSrc} muted loop autoPlay playsInline preload="metadata" aria-hidden="true" />
+                    ) : album.coverSrc ? (
+                      <img src={album.coverSrc} alt="" loading="lazy" decoding="async" />
+                    ) : (
+                      <span className="album-tile-placeholder" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM8 9h.01M20 15l-5-5-7 7" /></svg>
+                        <span>NEW ALBUM</span>
+                      </span>
+                    )}
                     <span className="album-info">
                       <span className="album-info-copy">
                         <strong>{album.title}</strong>
                         {album.description && <span className="album-info-description">{album.description}</span>}
                       </span>
-                      <span>{album.count} photos</span>
+                      <span>{album.count} {album.count === 1 ? "item" : "items"}</span>
                     </span>
                   </Link>
                 ))}
@@ -619,7 +745,7 @@ export default function HomePage() {
                 <h2 id="gallery-title">{galleryData?.galleryTitle ?? "Our gallery"}</h2>
               </div>
             </div>
-            <div className="filter-row" role="group" aria-label="Filter photos by year">
+            <div className="filter-row" role="group" aria-label="Filter memories by year">
               {years.map((year) => (
                 <button
                   className={`filter-button${yearFilter === year ? " active" : ""}`}
@@ -637,38 +763,57 @@ export default function HomePage() {
             </div>
             {galleryError && <p className="gallery-error" role="alert">{galleryError}</p>}
             {galleryLoading ? (
-              <p className="empty-results" role="status">Loading photos…</p>
-            ) : visiblePhotos.length > 0 ? (
+              <p className="empty-results" role="status">Loading memories…</p>
+            ) : visibleMedia.length > 0 ? (
               <div className="masonry">
-                {visiblePhotos.map((photo) => {
-                  const favorite = favorites.includes(photo.id);
+                {visibleMedia.map((media) => {
+                  const favorite = favorites.includes(media.id);
                   return (
-                    <article className="photo-card" key={photo.id}>
-                      <button
-                        className="photo-open"
-                        type="button"
-                        onClick={() => setLightboxPhoto(photo)}
-                        aria-label={`Open photo from ${formatPhotoDate(photo.date)}`}
-                      >
-                        <span className="photo-image">
-                          <img
-                            src={photo.src}
-                            alt={photo.caption || `Photo from ${formatPhotoDate(photo.date)}`}
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <span className="photo-shade" aria-hidden="true" />
-                                        <span className="photo-caption">
-                                          <time className="photo-date" dateTime={photo.date}>{formatPhotoDate(photo.date)}</time>
-                                        </span>
-                        </span>
-                      </button>
+                    <article className="photo-card" key={media.id}>
+                      {media.mediaType === "video" ? (
+                        <div className="video-media-wrap">
+                          <video
+                            className="gallery-video"
+                            src={media.src}
+                            controls
+                            playsInline
+                            preload="none"
+                            aria-label={`Video from ${formatPhotoDate(media.date)}`}
+                          >
+                            Your browser does not support video playback.
+                          </video>
+                          <div className="video-card-caption">
+                            <time className="photo-date" dateTime={media.date}>{formatPhotoDate(media.date)}</time>
+                            {media.caption && <span>{media.caption}</span>}
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          className="photo-open"
+                          type="button"
+                          onClick={() => setLightboxPhoto(media)}
+                          aria-label={`Open photo from ${formatPhotoDate(media.date)}`}
+                        >
+                          <span className="photo-image">
+                            <img
+                              src={media.src}
+                              alt={media.caption || `Photo from ${formatPhotoDate(media.date)}`}
+                              loading="lazy"
+                              decoding="async"
+                            />
+                            <span className="photo-shade" aria-hidden="true" />
+                            <span className="photo-caption">
+                              <time className="photo-date" dateTime={media.date}>{formatPhotoDate(media.date)}</time>
+                            </span>
+                          </span>
+                        </button>
+                      )}
                       <button
                         className={`favorite-card${favorite ? " is-favorite" : ""}`}
                         type="button"
-                        aria-label={favorite ? "Remove photo from favorites" : "Add photo to favorites"}
+                        aria-label={favorite ? "Remove media from favorites" : "Add media to favorites"}
                         aria-pressed={favorite}
-                        onClick={() => toggleFavorite(photo)}
+                        onClick={() => toggleFavorite(media)}
                       >
                         <HeartIcon filled={favorite} />
                       </button>
@@ -678,10 +823,10 @@ export default function HomePage() {
               </div>
             ) : (
               <p className="empty-results">
-                {galleryError ? "Photos could not be loaded." : "No photos have been added to this memory yet."}
+                {galleryError ? "Gallery media could not be loaded." : "No photos or videos have been added yet."}
               </p>
             )}
-            {visibleCount < filteredPhotos.length && (
+            {visibleCount < filteredMedia.length && (
               <div className="load-more-wrap">
                 <button className="button load-more" type="button" onClick={() => setVisibleCount((count) => count + 4)}>
                   LOAD MORE
@@ -698,7 +843,7 @@ export default function HomePage() {
       )}
 
       <footer className="site-footer">
-        <span>{galleryPhotos.length} PHOTOS · {albums.length} ALBUMS</span>
+        <span>{galleryMedia.length} ITEMS · {albums.length} ALBUMS</span>
         <span>MADE WITH LOVE</span>
       </footer>
 
@@ -721,7 +866,7 @@ export default function HomePage() {
           >
             <div className="lightbox-top">
               <span className="lightbox-count">
-                {String(Math.max(lightboxIndex + 1, 1)).padStart(2, "0")} / {String(filteredPhotos.length).padStart(2, "0")}
+                {String(Math.max(lightboxIndex + 1, 1)).padStart(2, "0")} / {String(filteredImages.length).padStart(2, "0")}
               </span>
               <div className="lightbox-tools">
                 <button

@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { clearGalleryCache, getGalleryData } from "@/lib/gallery-client";
-import type { GalleryAlbum, GalleryPhoto } from "@/lib/gallery-types";
+import { deleteGalleryMedia, uploadGalleryMedia } from "@/lib/gallery-management";
+import type { GalleryAlbum, GalleryMedia } from "@/lib/gallery-types";
 
 function formatPhotoDate(date: string) {
   return new Date(`${date}T12:00:00`).toLocaleDateString("en-US", {
@@ -28,13 +29,20 @@ function HeartIcon({ filled = false }: { filled?: boolean }) {
 export default function AlbumDetail({ albumId }: { albumId: string }) {
   const router = useRouter();
   const [album, setAlbum] = useState<GalleryAlbum | null>(null);
-  const [photos, setPhotos] = useState<GalleryPhoto[]>([]);
+  const [media, setMedia] = useState<GalleryMedia[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [lockError, setLockError] = useState("");
   const [locking, setLocking] = useState(false);
-  const [lightboxPhoto, setLightboxPhoto] = useState<GalleryPhoto | null>(null);
+  const [lightboxPhoto, setLightboxPhoto] = useState<GalleryMedia | null>(null);
   const [favorites, setFavorites] = useState<string[]>([]);
+  const [editMode, setEditMode] = useState(false);
+  const [addingMedia, setAddingMedia] = useState(false);
+  const [deletingMediaId, setDeletingMediaId] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState("");
+  const [uploadError, setUploadError] = useState("");
+  const [uploadMessage, setUploadMessage] = useState("");
+  const uploadInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -43,7 +51,7 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
         if (!active) return;
         const currentAlbum = result.albums.find((item) => item.id === albumId);
         setAlbum(currentAlbum ?? null);
-        setPhotos(result.photos.filter((photo) => photo.albumId === albumId));
+        setMedia(result.media.filter((item) => item.albumId === albumId));
         if (!currentAlbum) setError("This album could not be found.");
       })
       .catch((loadError: unknown) => {
@@ -75,11 +83,12 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
 
   const navigatePhoto = useCallback((direction: number) => {
     setLightboxPhoto((current) => {
-      if (!current || photos.length === 0) return current;
-      const index = photos.findIndex((photo) => photo.id === current.id);
-      return photos[(index + direction + photos.length) % photos.length];
+      const images = media.filter((item) => item.mediaType === "image");
+      if (!current || images.length === 0) return current;
+      const index = images.findIndex((item) => item.id === current.id);
+      return images[(index + direction + images.length) % images.length];
     });
-  }, [photos]);
+  }, [media]);
 
   useEffect(() => {
     if (!lightboxPhoto) return;
@@ -93,19 +102,103 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
   }, [lightboxPhoto, navigatePhoto]);
 
   const photoIndex = useMemo(
-    () => lightboxPhoto ? photos.findIndex((photo) => photo.id === lightboxPhoto.id) : -1,
-    [lightboxPhoto, photos],
+    () => lightboxPhoto
+      ? media.filter((item) => item.mediaType === "image").findIndex((item) => item.id === lightboxPhoto.id)
+      : -1,
+    [lightboxPhoto, media],
   );
 
-  function toggleFavorite(photo: GalleryPhoto) {
-    const next = favorites.includes(photo.id)
-      ? favorites.filter((id) => id !== photo.id)
-      : [...favorites, photo.id];
+  function toggleFavorite(item: GalleryMedia) {
+    const next = favorites.includes(item.id)
+      ? favorites.filter((id) => id !== item.id)
+      : [...favorites, item.id];
     setFavorites(next);
     try {
       localStorage.setItem("our-memories-favorites", JSON.stringify(next));
     } catch {
       setError("Your browser could not save this favorite.");
+    }
+  }
+
+  async function addMemories() {
+    const files = Array.from(uploadInputRef.current?.files ?? []);
+    if (!files.length) return;
+
+    setAddingMedia(true);
+    setUploadError("");
+    setUploadMessage("");
+    let uploadedCount = 0;
+    const failures: string[] = [];
+
+    try {
+      for (const [index, file] of files.entries()) {
+        setUploadProgress(`ADDING ${index + 1} OF ${files.length}...`);
+        try {
+          await uploadGalleryMedia(file, albumId);
+          uploadedCount += 1;
+        } catch (uploadFailure) {
+          const reason = uploadFailure instanceof Error ? uploadFailure.message : "Upload failed.";
+          failures.push(`${file.name}: ${reason}`);
+        }
+      }
+
+      if (uploadInputRef.current) uploadInputRef.current.value = "";
+      if (uploadedCount > 0) {
+        clearGalleryCache();
+        try {
+          const result = await getGalleryData();
+          const updatedAlbum = result.albums.find((item) => item.id === albumId);
+          if (!updatedAlbum) throw new Error("The album could not be found after upload.");
+          setAlbum(updatedAlbum);
+          setMedia(result.media.filter((item) => item.albumId === albumId));
+        } catch {
+          setUploadError(`Added ${uploadedCount} file${uploadedCount === 1 ? "" : "s"}, but the album could not refresh. Reload to see the changes.`);
+          return;
+        }
+      }
+
+      if (failures.length) {
+        const addedMessage = uploadedCount ? `Added ${uploadedCount} file${uploadedCount === 1 ? "" : "s"}. ` : "";
+        setUploadError(`${addedMessage}${failures.join(" ")}`);
+      } else {
+        setUploadMessage(`Added ${uploadedCount} file${uploadedCount === 1 ? "" : "s"} to this album.`);
+      }
+    } finally {
+      setAddingMedia(false);
+      setUploadProgress("");
+    }
+  }
+
+  async function deleteMedia(item: GalleryMedia) {
+    if (!window.confirm(`Permanently delete "${item.downloadName}" from this album?`)) return;
+
+    setDeletingMediaId(item.id);
+    setUploadError("");
+    setUploadMessage("");
+    try {
+      const warnings = await deleteGalleryMedia(item.id);
+      setFavorites((current) => current.filter((id) => id !== item.id));
+      setLightboxPhoto((current) => current?.id === item.id ? null : current);
+
+      clearGalleryCache();
+      try {
+        const result = await getGalleryData();
+        const updatedAlbum = result.albums.find((entry) => entry.id === albumId);
+        if (!updatedAlbum) throw new Error("The album could not be found after deletion.");
+        setAlbum(updatedAlbum);
+        setMedia(result.media.filter((entry) => entry.albumId === albumId));
+        setUploadMessage(
+          warnings.length
+            ? `Media deleted. ${warnings.join(" ")}`
+            : `${item.mediaType === "video" ? "Video" : "Photo"} deleted.`,
+        );
+      } catch {
+        setUploadError("Media was deleted, but the album could not refresh. Reload to see the changes.");
+      }
+    } catch (deleteError) {
+      setUploadError(deleteError instanceof Error ? deleteError.message : "The media could not be deleted.");
+    } finally {
+      setDeletingMediaId(null);
     }
   }
 
@@ -138,9 +231,52 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
       </header>
 
       <section className="album-page-content" aria-labelledby="album-page-title">
-        <p className="eyebrow">ALBUM · {loading ? "LOADING" : album?.count ?? 0} PHOTOS</p>
+        <p className="eyebrow">ALBUM · {loading ? "LOADING" : album?.count ?? 0} ITEMS</p>
         <h1 id="album-page-title">{album?.title ?? (loading ? "Loading album" : "Album unavailable")}</h1>
         {album?.description && <p className="album-description">{album.description}</p>}
+        {album && (
+          <>
+            <div className="album-management-actions">
+              <button
+                className="button"
+                type="button"
+                aria-expanded={editMode}
+                aria-controls="album-media-form"
+                disabled={addingMedia || deletingMediaId !== null}
+                onClick={() => {
+                  setEditMode((editing) => !editing);
+                  setUploadError("");
+                  setUploadMessage("");
+                }}
+              >
+                {editMode ? "DONE" : "EDIT"}
+              </button>
+            </div>
+            {editMode && (
+              <div id="album-media-form" className="album-add-media">
+                <input
+                  ref={uploadInputRef}
+                  id="album-media-input"
+                  type="file"
+                  multiple
+                  hidden
+                  accept="image/jpeg,image/png,image/webp,image/gif,image/avif,video/mp4,video/webm"
+                  onChange={() => void addMemories()}
+                />
+                <button
+                  className="button"
+                  type="button"
+                  disabled={addingMedia || deletingMediaId !== null}
+                  onClick={() => uploadInputRef.current?.click()}
+                >
+                  {addingMedia ? uploadProgress || "ADDING..." : "ADD TO ALBUM"}
+                </button>
+                {uploadError && <p className="gallery-error" role="alert">{uploadError}</p>}
+                {uploadMessage && <p className="management-message" role="status">{uploadMessage}</p>}
+              </div>
+            )}
+          </>
+        )}
         <div className="album-page-rule" />
         {error && (
           <div className="album-page-message" role="alert">
@@ -151,37 +287,67 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
         {lockError && <p className="gallery-error" role="alert">{lockError}</p>}
         {loading ? (
           <p className="empty-results" role="status">Gathering these memories…</p>
-        ) : photos.length > 0 ? (
+        ) : media.length > 0 ? (
           <div className="masonry album-photo-grid">
-            {photos.map((photo) => {
-              const favorite = favorites.includes(photo.id);
+            {media.map((item) => {
+              const favorite = favorites.includes(item.id);
               return (
-                <article className="photo-card" key={photo.id}>
-                  <button
-                    className="photo-open"
-                    type="button"
-                    aria-label={`Open photo from ${formatPhotoDate(photo.date)}`}
-                    onClick={() => setLightboxPhoto(photo)}
-                  >
-                    <span className="photo-image">
-                      <img
-                        src={photo.src}
-                        alt={photo.caption || `Photo from ${formatPhotoDate(photo.date)}`}
-                        loading="lazy"
-                        decoding="async"
-                      />
-                      <span className="photo-shade" aria-hidden="true" />
-                      <span className="photo-caption">
-                        <time className="photo-date" dateTime={photo.date}>{formatPhotoDate(photo.date)}</time>
+                <article className="photo-card" key={item.id}>
+                  {item.mediaType === "video" ? (
+                    <div className="video-media-wrap">
+                      <video
+                        className="gallery-video"
+                        src={item.src}
+                        controls
+                        playsInline
+                        preload="none"
+                        aria-label={`Video from ${formatPhotoDate(item.date)}`}
+                      >
+                        Your browser does not support video playback.
+                      </video>
+                      <div className="video-card-caption">
+                        <time className="photo-date" dateTime={item.date}>{formatPhotoDate(item.date)}</time>
+                        {item.caption && <span>{item.caption}</span>}
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      className="photo-open"
+                      type="button"
+                      aria-label={`Open photo from ${formatPhotoDate(item.date)}`}
+                      onClick={() => setLightboxPhoto(item)}
+                    >
+                      <span className="photo-image">
+                        <img
+                          src={item.src}
+                          alt={item.caption || `Photo from ${formatPhotoDate(item.date)}`}
+                          loading="lazy"
+                          decoding="async"
+                        />
+                        <span className="photo-shade" aria-hidden="true" />
+                        <span className="photo-caption">
+                          <time className="photo-date" dateTime={item.date}>{formatPhotoDate(item.date)}</time>
+                        </span>
                       </span>
-                    </span>
-                  </button>
+                    </button>
+                  )}
+                  {editMode && (
+                    <button
+                      className="media-delete"
+                      type="button"
+                      disabled={deletingMediaId !== null || addingMedia}
+                      onClick={() => void deleteMedia(item)}
+                      aria-label={`Delete ${item.mediaType} ${item.downloadName}`}
+                    >
+                      {deletingMediaId === item.id ? "DELETING..." : "DELETE"}
+                    </button>
+                  )}
                   <button
                     className={`favorite-card${favorite ? " is-favorite" : ""}`}
                     type="button"
-                    aria-label={favorite ? "Remove photo from favorites" : "Add photo to favorites"}
+                    aria-label={favorite ? "Remove media from favorites" : "Add media to favorites"}
                     aria-pressed={favorite}
-                    onClick={() => toggleFavorite(photo)}
+                    onClick={() => toggleFavorite(item)}
                   >
                     <HeartIcon filled={favorite} />
                   </button>
@@ -190,12 +356,12 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
             })}
           </div>
         ) : !loading && !error ? (
-          <p className="empty-results">There are no photos in this album yet.</p>
+          <p className="empty-results">There are no photos or videos in this album yet.</p>
         ) : null}
       </section>
 
       <footer className="site-footer">
-        <span>{photos.length} PHOTOS · {album ? "1 ALBUM" : "OUR ALBUMS"}</span>
+        <span>{media.length} ITEMS · {album ? "1 ALBUM" : "OUR ALBUMS"}</span>
         <span>MADE WITH LOVE</span>
       </footer>
 
@@ -214,7 +380,7 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
           >
             <div className="lightbox-top">
               <span className="lightbox-count">
-                {String(photoIndex + 1).padStart(2, "0")} / {String(photos.length).padStart(2, "0")}
+                {String(photoIndex + 1).padStart(2, "0")} / {String(media.filter((item) => item.mediaType === "image").length).padStart(2, "0")}
               </span>
               <div className="lightbox-tools">
                 <button
