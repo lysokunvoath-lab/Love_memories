@@ -93,3 +93,18 @@ export async function deleteGalleryMedia(id: string) {
     : [];
   return warnings;
 }
+
+export async function deleteGalleryAlbum(albumId: string) {
+  const response = await fetch("/api/gallery", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ albumId }),
+  });
+  const result: unknown = await response.json();
+  if (!response.ok) throw new Error(getGalleryErrorMessage(result));
+
+  const warnings = isRecord(result) && Array.isArray(result.warnings)
+    ? result.warnings.filter((warning): warning is string => typeof warning === "string")
+    : [];
+  return warnings;
+}

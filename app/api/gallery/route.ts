@@ -505,6 +505,61 @@ export async function DELETE(request: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Choose a media item to delete." }, { status: 400 });
   }
+  if (isRecord(payload) && typeof payload.albumId === "string") {
+    if (!/^[0-9a-f-]{36}$/i.test(payload.albumId)) {
+      return NextResponse.json({ error: "Choose a valid album to delete." }, { status: 400 });
+    }
+
+    try {
+      const galleryId = await getGalleryId(supabase);
+      const { data: album, error: albumError } = await supabase
+        .from("memories")
+        .select("id")
+        .eq("id", payload.albumId)
+        .eq("gallery_id", galleryId)
+        .maybeSingle();
+      if (albumError) throw albumError;
+      if (!album) return NextResponse.json({ error: "That album could not be found." }, { status: 404 });
+
+      const { data: media, error: mediaError } = await supabase
+        .from("media")
+        .select("id, storage_path")
+        .eq("memory_id", album.id);
+      if (mediaError) throw mediaError;
+
+      if (media.length) {
+        const { error: deleteMediaError } = await supabase
+          .from("media")
+          .delete()
+          .in("id", media.map((item) => item.id));
+        if (deleteMediaError) throw deleteMediaError;
+      }
+
+      const { error: deleteAlbumError } = await supabase
+        .from("memories")
+        .delete()
+        .eq("id", album.id)
+        .eq("gallery_id", galleryId);
+      if (deleteAlbumError) throw deleteAlbumError;
+
+      const warnings: string[] = [];
+      const storagePaths = media.map((item) => item.storage_path);
+      if (storagePaths.length) {
+        const { error: storageError } = await supabase.storage
+          .from(storageBucket)
+          .remove(storagePaths);
+        if (storageError) {
+          console.error("The album was deleted but its stored files could not be removed.", storageError);
+          warnings.push("The album was deleted, but some stored files could not be removed.");
+        }
+      }
+
+      return NextResponse.json({ deleted: true, warnings });
+    } catch (error) {
+      console.error("Could not delete a Supabase gallery album.", error);
+      return NextResponse.json({ error: "Could not delete that album. Please try again." }, { status: 502 });
+    }
+  }
   if (!isRecord(payload) || typeof payload.id !== "string" || !/^[0-9a-f-]{36}$/i.test(payload.id)) {
     return NextResponse.json({ error: "Choose a valid media item to delete." }, { status: 400 });
   }

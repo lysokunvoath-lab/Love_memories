@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { clearGalleryCache, getGalleryData } from "@/lib/gallery-client";
-import { deleteGalleryMedia, uploadGalleryMedia } from "@/lib/gallery-management";
+import { deleteGalleryAlbum, deleteGalleryMedia, uploadGalleryMedia } from "@/lib/gallery-management";
 import type { GalleryAlbum, GalleryMedia } from "@/lib/gallery-types";
 import AnniversaryGate from "@/app/components/AnniversaryGate";
 
@@ -42,6 +42,8 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
   const [editMode, setEditMode] = useState(false);
   const [addingMedia, setAddingMedia] = useState(false);
   const [deletingMediaId, setDeletingMediaId] = useState<string | null>(null);
+  const [deletingAlbum, setDeletingAlbum] = useState(false);
+  const [albumDeleteError, setAlbumDeleteError] = useState("");
   const [uploadProgress, setUploadProgress] = useState("");
   const [uploadError, setUploadError] = useState("");
   const [uploadMessage, setUploadMessage] = useState("");
@@ -233,6 +235,29 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
     }
   }
 
+  async function deleteAlbum() {
+    if (!album || !window.confirm(`Permanently delete "${album.title}" and all ${album.count} items? This cannot be undone.`)) return;
+
+    setDeletingAlbum(true);
+    setAlbumDeleteError("");
+    try {
+      const warnings = await deleteGalleryAlbum(album.id);
+      const nextFavorites = favorites.filter((id) => !media.some((item) => item.id === id));
+      setFavorites(nextFavorites);
+      try {
+        localStorage.setItem("our-memories-favorites", JSON.stringify(nextFavorites));
+      } catch {
+        window.alert("The album was deleted, but saved favorites could not be updated.");
+      }
+      if (warnings.length) window.alert(warnings.join(" "));
+      clearGalleryCache();
+      router.replace("/#albums");
+    } catch (deleteError) {
+      setAlbumDeleteError(deleteError instanceof Error ? deleteError.message : "The album could not be deleted.");
+      setDeletingAlbum(false);
+    }
+  }
+
   async function lockGallery() {
     setLocking(true);
     setLockError("");
@@ -285,11 +310,19 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
           <>
             <div className="album-management-actions">
               <button
+                className="button button-danger"
+                type="button"
+                disabled={addingMedia || deletingMediaId !== null || deletingAlbum}
+                onClick={() => void deleteAlbum()}
+              >
+                {deletingAlbum ? "DELETING ALBUM..." : "DELETE ALBUM"}
+              </button>
+              <button
                 className="button"
                 type="button"
                 aria-expanded={editMode}
                 aria-controls="album-media-form"
-                disabled={addingMedia || deletingMediaId !== null}
+                disabled={addingMedia || deletingMediaId !== null || deletingAlbum}
                 onClick={() => {
                   setEditMode((editing) => !editing);
                   setUploadError("");
@@ -299,6 +332,7 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
                 {editMode ? "DONE" : "EDIT"}
               </button>
             </div>
+            {albumDeleteError && <p className="gallery-error" role="alert">{albumDeleteError}</p>}
             {editMode && (
               <div id="album-media-form" className="album-add-media">
                 <input
@@ -313,7 +347,7 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
                 <button
                   className="button"
                   type="button"
-                  disabled={addingMedia || deletingMediaId !== null}
+                  disabled={addingMedia || deletingMediaId !== null || deletingAlbum}
                   onClick={() => uploadInputRef.current?.click()}
                 >
                   {addingMedia ? uploadProgress || "ADDING..." : "ADD TO ALBUM"}
@@ -382,7 +416,7 @@ export default function AlbumDetail({ albumId }: { albumId: string }) {
                     <button
                       className="media-delete"
                       type="button"
-                      disabled={deletingMediaId !== null || addingMedia}
+                      disabled={deletingMediaId !== null || addingMedia || deletingAlbum}
                       onClick={() => void deleteMedia(item)}
                       aria-label={`Delete ${item.mediaType} ${item.downloadName}`}
                     >
